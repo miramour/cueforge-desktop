@@ -505,6 +505,9 @@ small,
   background: color-mix(in srgb, var(--pad) 10%, transparent);
 }
 .pad-progress {
+  width: 100%;
+  transform: scaleX(0);
+  transform-origin: left;
   position: absolute;
   bottom: 0;
   left: 0;
@@ -666,6 +669,9 @@ small,
   margin-left: auto;
   white-space: nowrap;
 }
+.play-time > b {
+  font-weight: inherit;
+}
 .play-time > span {
   color: var(--muted);
 }
@@ -764,7 +770,8 @@ small,
     #e6c279 85%,
     #e67b84 100%
   );
-  transition: width 0.07s;
+  transform: scaleX(0);
+  transform-origin: left;
 }
 .status-bar {
   height: 28px;

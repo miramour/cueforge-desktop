@@ -43,6 +43,7 @@ export interface Pad {
   missing?: boolean;
 }
 export interface Bank {
+  grid: [number, number];
   name: string;
   color: string;
   pads: (Pad | null)[];
@@ -100,6 +101,7 @@ export function freshProject(): Project {
     banks: COLORS.map((color, i) => ({
       name: String.fromCharCode(65 + i),
       color,
+      grid: [4, 3],
       pads: Array(BANK_SIZE).fill(null),
     })),
     settings: {
@@ -158,6 +160,14 @@ const color = (x: unknown, d: string) =>
   typeof x === 'string' && /^#[0-9a-f]{6}$/i.test(x) ? x : d;
 const obj = (x: unknown): Record<string, any> =>
   x && typeof x === 'object' && !Array.isArray(x) ? (x as Record<string, any>) : {};
+function readGrid(grid: unknown): [number, number] | null {
+  return Array.isArray(grid) &&
+    grid.length === 2 &&
+    validGridSize(grid[0]) &&
+    validGridSize(grid[1])
+    ? [grid[0], grid[1]]
+    : null;
+}
 export function validateProject(raw: unknown): Project {
   const r = obj(raw);
   if (r.format !== 'cueforge' || r.version !== 1 || !Array.isArray(r.banks) || r.banks.length !== 8)
@@ -166,11 +176,15 @@ export function validateProject(raw: unknown): Project {
   p.name = str(r.name, p.name);
   p.activeBank = Math.trunc(number(r.activeBank, 0, 0, 7));
   const ids = new Set<string>();
+  const s = obj(r.settings);
+  const legacyGrid = readGrid(s.grid) ?? p.settings.grid;
+  p.settings.grid = legacyGrid;
   p.banks = r.banks.map((b: unknown, i: number) => {
     const bank = obj(b);
     return {
       name: str(bank.name, p.banks[i].name, 60),
       color: color(bank.color, COLORS[i]),
+      grid: readGrid(bank.grid) ?? [...legacyGrid],
       pads: Array.from({ length: BANK_SIZE }, (_, j) => {
         const a = Array.isArray(bank.pads) ? bank.pads[j] : null;
         if (!a) return null;
@@ -202,7 +216,6 @@ export function validateProject(raw: unknown): Project {
       }),
     };
   });
-  const s = obj(r.settings);
   for (const k of [
     'muted',
     'restore',
@@ -224,13 +237,6 @@ export function validateProject(raw: unknown): Project {
   if (s.midiMode === 'pad') p.settings.midiMode = 'pad';
   if (['generic', 'launchpad', 'apc'].includes(s.midiProfile))
     p.settings.midiProfile = s.midiProfile;
-  if (
-    Array.isArray(s.grid) &&
-    s.grid.length === 2 &&
-    validGridSize(s.grid[0]) &&
-    validGridSize(s.grid[1])
-  )
-    p.settings.grid = [s.grid[0], s.grid[1]];
   const validTarget = (t: string) =>
     /^(cell:\d{1,3}|pad:[\w-]+|bank:[0-7]|action:(play|pause|stop|panic|restart|loop|prevBank|nextBank|contents|volumeUp|volumeDown|mute|master|cue))$/.test(
       t,

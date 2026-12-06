@@ -1,6 +1,9 @@
 import type { AudioFile } from './bridge';
 import type { Pad, Project } from './model';
 import { clamp, nextPad } from './model';
+const CACHE_LIMIT = 96 * 1024 * 1024;
+const MAX_DECODED_TRACK = 48 * 1024 * 1024;
+
 interface Voice {
   pad: Pad;
   gain: GainNode;
@@ -43,10 +46,14 @@ export class AudioEngine {
   private epoch = 0;
   private pending = new Map<string, number>();
   private cueRevision = 0;
+  private cueRequested: string | null = null;
   private cueReady = false;
   private configuredMain: string | null = null;
   private configuredCue: string | null = null;
-  private timer: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setInterval>;
+  private idleTimer?: ReturnType<typeof setTimeout>;
+  private recordingFlush = false;
+  private meterSamples = new Float32Array(this.meter.fftSize);
   private recorder: AudioWorkletNode | null = null;
   private writeQueue = Promise.resolve();
   private queuedBytes = 0;
@@ -70,7 +77,30 @@ export class AudioEngine {
       this.requests.get(e.data.id)?.(e.data);
       this.requests.delete(e.data.id);
     };
-    this.timer = setInterval(() => this.tick(), 30);
+    this.activityChanged();
+  }
+  private activityChanged() {
+    const active = [...this.voices.values(), ...(this.cueVoice ? [this.cueVoice] : [])].filter(
+      (v) => !v.paused,
+    );
+    const needsChecks = active.some((v) => v.media || v.stopAt !== undefined);
+    if (needsChecks && !this.timer) this.timer = setInterval(() => this.tick(), 30);
+    if (!needsChecks && this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      if (
+        !this.recording &&
+        !this.recordingFlush &&
+        ![...this.voices.values()].some((v) => !v.paused) &&
+        !this.scheduled
+      )
+        void this.context.suspend().catch(() => {});
+      if (!this.cueVoice) void this.cueContext.suspend().catch(() => {});
+    }, 750);
+    this.onChange();
   }
   async configure(p: Project) {
     if (this.project && this.project.settings.mode !== p.settings.mode) this.cancelScheduled();
@@ -150,9 +180,12 @@ export class AudioEngine {
         this.files.set(pad.file, info);
         duration = await this.metadata(info);
       }
-      if (duration > 600 || info.size > 50 * 1024 * 1024) {
+      if (
+        duration * this.context.sampleRate * 2 * 4 > MAX_DECODED_TRACK ||
+        info.size > MAX_DECODED_TRACK
+      ) {
         if (!pad.duration) this.onAnalysis(pad.id, { duration, bpm: pad.bpm, peaks: pad.peaks });
-        if (!this.analyzed.has(pad.id)) {
+        if (!pad.peaks.length && !this.analyzed.has(pad.id)) {
           this.analyzed.add(pad.id);
           void window.cue
             .analyze(pad.file, duration)
@@ -184,12 +217,12 @@ export class AudioEngine {
         buffer = await this.context.decodeAudioData(await decoded.arrayBuffer());
       }
       const bytes = buffer.length * buffer.numberOfChannels * 4;
-      while (this.cacheBytes + bytes > 256 * 1024 * 1024 && this.cache.size) {
+      while (this.cacheBytes + bytes > CACHE_LIMIT && this.cache.size) {
         const [key, b] = this.cache.entries().next().value!;
         this.cache.delete(key);
         this.cacheBytes -= b.length * b.numberOfChannels * 4;
       }
-      if (bytes <= 256 * 1024 * 1024) {
+      if (bytes <= CACHE_LIMIT) {
         this.cache.set(pad.file, buffer);
         this.cacheBytes += bytes;
       }
@@ -204,7 +237,7 @@ export class AudioEngine {
     }
   }
   private analyzeBuffer(pad: Pad, buffer: AudioBuffer) {
-    if (this.analyzed.has(pad.id)) return;
+    if (pad.peaks.length || this.analyzed.has(pad.id)) return;
     this.analyzed.add(pad.id);
     const id = ++this.analysisId;
     const mono = buffer.getChannelData(0).slice();
@@ -234,7 +267,6 @@ export class AudioEngine {
     const revision = ++this.revision,
       epoch = this.epoch;
     this.pending.set(pad.id, revision);
-    await this.context.resume();
     let buffer: AudioBuffer | null;
     try {
       buffer = await this.buffer(pad);
@@ -253,8 +285,21 @@ export class AudioEngine {
       for (const v of this.voices.values())
         this.stop(v.pad.id, v.pad.fade ? (v.pad.fadeOut ?? this.project.settings.fadeOut) : 0);
     else this.stop(pad.id, 0);
-    await this.startVoice(pad, buffer, false, pad.start);
-    this.onChange();
+    this.pending.set(pad.id, revision);
+    try {
+      await this.startVoice(
+        pad,
+        buffer,
+        false,
+        pad.start,
+        0,
+        undefined,
+        () => this.pending.get(pad.id) === revision,
+      );
+    } finally {
+      if (this.pending.get(pad.id) === revision) this.pending.delete(pad.id);
+    }
+    this.activityChanged();
   }
   private async startVoice(
     pad: Pad,
@@ -263,11 +308,12 @@ export class AudioEngine {
     offset: number,
     when = 0,
     afterId?: string,
+    canStart = () => true,
   ) {
     const context = cue ? this.cueContext : this.context;
     const epoch = this.epoch;
     await context.resume();
-    if (epoch !== this.epoch) return;
+    if (epoch !== this.epoch || !canStart()) return;
     const startAt = Math.max(when, context.currentTime);
     const gain = context.createGain();
     gain.connect(cue ? this.cueMaster : this.limiter);
@@ -360,13 +406,13 @@ export class AudioEngine {
         this.voices.set(next.pad.id, next);
         this.onTrackStart(next.pad.id);
         void this.prepareNext(next);
-        this.onChange();
+        this.activityChanged();
         return;
       }
       const next = nextPad(this.project, v.pad.id);
       if (next) void this.trigger(next);
     }
-    this.onChange();
+    this.activityChanged();
   }
   private async prepareNext(voice: Voice) {
     if (
@@ -394,7 +440,15 @@ export class AudioEngine {
         when <= this.context.currentTime + 0.02
       )
         return;
-      await this.startVoice(next, buffer, false, next.start, when, voice.pad.id);
+      await this.startVoice(
+        next,
+        buffer,
+        false,
+        next.start,
+        when,
+        voice.pad.id,
+        () => generation === this.scheduleGeneration,
+      );
     } catch (e) {
       this.onError(String(e));
     }
@@ -449,7 +503,7 @@ export class AudioEngine {
     if (v.cue) {
       if (this.cueVoice === v) this.cueVoice = null;
     } else if (this.voices.get(v.pad.id) === v) this.voices.delete(v.pad.id);
-    this.onChange();
+    this.activityChanged();
   }
   stop(id: string, fade = 0) {
     if (this.scheduled?.afterId === id || this.scheduled?.voice.pad.id === id)
@@ -466,7 +520,17 @@ export class AudioEngine {
     v.gain.gain.cancelAndHoldAtTime(now);
     v.gain.gain.linearRampToValueAtTime(0, now + fade);
     v.stopAt = now + fade;
-    this.onChange();
+    this.activityChanged();
+  }
+  stopPads(ids: Set<string>) {
+    if (this.cueVoice && ids.has(this.cueVoice.pad.id)) this.stopCue();
+    else if (this.cueRequested && ids.has(this.cueRequested)) {
+      this.cueRevision++;
+      this.cueRequested = null;
+    }
+    // Cancel a queued transition, including one still decoding its next track.
+    this.cancelScheduled();
+    for (const id of ids) this.stop(id);
   }
   stopAll(fade = 0) {
     this.cancelScheduled();
@@ -499,29 +563,64 @@ export class AudioEngine {
           } catch {}
         }
       }
-    this.onChange();
+    this.activityChanged();
   }
   async resume() {
     for (const v of [...this.voices.values()])
       if (v.paused) {
         const { pad, offset } = v;
+        const buffer = await this.buffer(pad);
+        if (this.voices.get(pad.id) !== v) continue;
         this.dispose(v);
-        await this.startVoice(pad, await this.buffer(pad), false, offset);
+        const revision = ++this.revision;
+        this.pending.set(pad.id, revision);
+        try {
+          await this.startVoice(
+            pad,
+            buffer,
+            false,
+            offset,
+            0,
+            undefined,
+            () => this.pending.get(pad.id) === revision,
+          );
+        } finally {
+          if (this.pending.get(pad.id) === revision) this.pending.delete(pad.id);
+        }
       }
-    this.onChange();
+    this.activityChanged();
   }
   async seek(id: string, position: number) {
     this.cancelScheduled();
     const v = this.voices.get(id);
     if (!v) return;
-    const p = v.pad;
-    const pos = clamp(position, p.start, v.end - 0.01);
+    const pad = v.pad;
+    const pos = clamp(position, pad.start, v.end - 0.01);
+    const buffer = await this.buffer(pad);
+    if (this.voices.get(id) !== v) return;
     this.dispose(v);
-    await this.startVoice(p, await this.buffer(p), false, pos);
-    this.onChange();
+    const revision = ++this.revision;
+    this.pending.set(id, revision);
+    try {
+      await this.startVoice(
+        pad,
+        buffer,
+        false,
+        pos,
+        0,
+        undefined,
+        () => this.pending.get(id) === revision,
+      );
+    } finally {
+      if (this.pending.get(id) === revision) this.pending.delete(id);
+    }
+    this.activityChanged();
   }
   async preview(pad: Pad) {
+    const revision = ++this.cueRevision;
+    this.cueRequested = pad.id;
     const devices = await navigator.mediaDevices.enumerateDevices();
+    if (revision !== this.cueRevision) return;
     const main = devices.find(
         (d) => d.deviceId === (this.project.settings.mainDevice || 'default'),
       ),
@@ -532,6 +631,7 @@ export class AudioEngine {
       cue.deviceId === main?.deviceId ||
       (cue.groupId && cue.groupId === main?.groupId)
     ) {
+      this.cueRequested = null;
       this.onError('Для CUE выберите отдельный физический выход наушников в настройках аудио.');
       return;
     }
@@ -539,31 +639,40 @@ export class AudioEngine {
       this.stopCue();
       return;
     }
-    this.stopCue();
-    const revision = ++this.cueRevision;
+    if (this.cueVoice) this.dispose(this.cueVoice);
     try {
       const buffer = await this.buffer(pad);
       if (revision !== this.cueRevision || !this.cueReady) return;
-      await this.startVoice(pad, buffer, true, pad.start);
+      await this.startVoice(
+        pad,
+        buffer,
+        true,
+        pad.start,
+        0,
+        undefined,
+        () => revision === this.cueRevision,
+      );
     } catch (e) {
       this.onError(String(e));
+    } finally {
+      if (revision === this.cueRevision) this.cueRequested = null;
     }
-    this.onChange();
+    this.activityChanged();
   }
   stopCue() {
     this.cueRevision++;
+    this.cueRequested = null;
     if (this.cueVoice) this.dispose(this.cueVoice);
   }
   level(cue = false) {
     const a = cue ? this.cueMeter : this.meter;
-    const data = new Float32Array(a.fftSize);
+    const data = this.meterSamples;
     a.getFloatTimeDomainData(data);
     let peak = 0;
     for (const n of data) peak = Math.max(peak, Math.abs(n));
     return peak;
   }
   async startRecording() {
-    await this.context.resume();
     if (!this.recorder) {
       await this.context.audioWorklet.addModule(new URL('recorder.js', document.baseURI).href);
       this.recorder = new AudioWorkletNode(this.context, 'cue-recorder', {
@@ -609,25 +718,35 @@ export class AudioEngine {
     this.queuedBytes = 0;
     this.recordedAt = Date.now();
     this.recording = true;
+    await this.context.resume();
     this.recorder.port.postMessage('start');
+    this.activityChanged();
     return true;
   }
   async stopRecording() {
     if (!this.recording) return null;
     this.recording = false;
-    await new Promise<void>((resolve) => {
-      this.onFlushed = resolve;
-      this.recorder!.port.postMessage('stop');
-    });
-    await this.writeQueue;
-    return window.cue.recordStop();
+    this.recordingFlush = true;
+    try {
+      await new Promise<void>((resolve) => {
+        this.onFlushed = resolve;
+        this.recorder!.port.postMessage('stop');
+      });
+      await this.writeQueue;
+      return await window.cue.recordStop();
+    } finally {
+      this.recordingFlush = false;
+      this.activityChanged();
+    }
   }
   async exportTrim(pad: Pad) {
     return window.cue.exportClip(pad.file, pad.start, pad.end, pad.name);
   }
   destroy() {
-    clearInterval(this.timer);
+    this.onChange = () => {};
     this.stopAll();
+    clearInterval(this.timer);
+    clearTimeout(this.idleTimer);
     this.worker.terminate();
     void this.context.close();
     void this.cueContext.close();

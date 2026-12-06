@@ -1,5 +1,7 @@
 import {
   useEffect,
+  useId,
+  useMemo,
   useRef,
   useState,
   cloneElement,
@@ -108,7 +110,6 @@ function IconButton({
 function Wave({
   peaks,
   color = '#66e1c2',
-  progress = 0,
   onSeek,
   start = 0,
   end = 1,
@@ -116,13 +117,25 @@ function Wave({
 }: {
   peaks: number[];
   color?: string;
-  progress?: number;
   onSeek?: (n: number) => void;
   start?: number;
   end?: number;
   onSelect?: (a: number, b: number) => void;
 }) {
   const drag = useRef<number | null>(null);
+  const clip = useId();
+  const bars = useMemo(
+    () =>
+      peaks
+        .map((p, i) => {
+          const x = ((i + 0.5) / peaks.length) * 1000;
+          const h = Math.max(1, p * 75);
+          return `M${x.toFixed(2)} ${(45 - h / 2).toFixed(2)}v${h.toFixed(2)}`;
+        })
+        .join(''),
+    [peaks],
+  );
+  const strokeWidth = Math.max(1, 700 / peaks.length);
   const ratio = (e: React.PointerEvent<SVGSVGElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
     return clamp((e.clientX - r.left) / r.width, 0, 1);
@@ -149,22 +162,27 @@ function Wave({
       }}
     >
       <line x1="0" x2="1000" y1="45" y2="45" stroke="currentColor" opacity=".1" />
-      {peaks.map((p, i) => {
-        const x = ((i + 0.5) / peaks.length) * 1000,
-          h = Math.max(1, p * 75);
-        return (
+      <path d={bars} stroke="currentColor" strokeOpacity=".22" strokeWidth={strokeWidth} />
+      {onSeek && (
+        <>
+          <defs>
+            <clipPath id={clip}>
+              <rect data-wave-reveal width="0" height="90" />
+            </clipPath>
+          </defs>
+          <path d={bars} stroke={color} strokeWidth={strokeWidth} clipPath={`url(#${clip})`} />
           <line
-            key={i}
-            x1={x}
-            x2={x}
-            y1={45 - h / 2}
-            y2={45 + h / 2}
-            stroke={i / peaks.length < progress ? color : 'currentColor'}
-            strokeOpacity={i / peaks.length < progress ? 1 : 0.22}
-            strokeWidth={Math.max(1, 700 / peaks.length)}
+            data-wave-cursor
+            x1="0"
+            x2="0"
+            y1="0"
+            y2="90"
+            stroke={color}
+            strokeWidth="2"
+            visibility="hidden"
           />
-        );
-      })}
+        </>
+      )}
       {onSelect && (
         <>
           <rect
@@ -178,23 +196,13 @@ function Wave({
           <line x1={end * 1000} x2={end * 1000} y1="0" y2="90" stroke={color} strokeWidth="3" />
         </>
       )}
-      {progress > 0 && (
-        <line
-          x1={progress * 1000}
-          x2={progress * 1000}
-          y1="0"
-          y2="90"
-          stroke={color}
-          strokeWidth="2"
-        />
-      )}
     </svg>
   );
 }
-function Meter({ value }: { value: number }) {
+function Meter({ channel }: { channel: 'main' | 'cue' }) {
   return (
     <div className="meter" aria-label="Уровень сигнала">
-      <span style={{ width: Math.min(100, value * 100) + '%' }} />
+      <span data-meter={channel} />
     </div>
   );
 }
@@ -364,21 +372,31 @@ export function App() {
     [search, setSearch] = useState(''),
     [message, setMessage] = useState('Готов к работе'),
     [error, setError] = useState(''),
-    [tick, setTick] = useState(0),
+    [activity, setActivity] = useState(0),
     [devices, setDevices] = useState<MediaDeviceInfo[]>([]),
     [keyLearn, setKeyLearn] = useState<string | null>(null),
     [midiLearn, setMidiLearn] = useState<string | null>(null),
     [midiLog, setMidiLog] = useState<string[]>([]),
     [confirmClear, setConfirmClear] = useState(false),
+    [cleared, setCleared] = useState<{
+      bank: number;
+      before: Project['banks'][number]['pads'];
+      keys: Project['keys'];
+      midi: Project['midi'];
+    } | null>(null),
     [version, setVersion] = useState(''),
     [busy, setBusy] = useState(false),
     [update, setUpdate] = useState<string | null>(null);
+  const surface = useRef<HTMLDivElement>(null);
   const engineRef = useRef<AudioEngine | null>(null),
     midiRef = useRef<MidiController | null>(null),
     current = useRef(p),
     actionRef = useRef<(target: string, value?: number) => void>(() => {}),
     restoreOnce = useRef(false);
   current.current = p;
+  const bank = p.banks[p.activeBank];
+  const grid = bank.grid;
+  const undoAvailable = cleared && !p.banks[cleared.bank].pads.some(Boolean);
   const engine = () => engineRef.current!;
   const notify = (s: string) => {
     setMessage(s);
@@ -396,6 +414,47 @@ export function App() {
           : { ...b, pads: b.pads.map((a, j) => (j === index && a ? { ...a, ...patch } : a)) },
       ),
     }));
+  const changeGrid = (bank: number, grid: [number, number]) =>
+    setP((old) => ({ ...old, banks: old.banks.map((b, i) => (i === bank ? { ...b, grid } : b)) }));
+  function clearBank(index: number) {
+    const before = current.current.banks[index].pads;
+    const ids = new Set(before.flatMap((pad) => (pad ? [pad.id] : [])));
+    if (!ids.size) return;
+    const belongsToBank = (target: string) => target.startsWith('pad:') && ids.has(target.slice(4));
+    const empty = Array<Pad | null>(BANK_SIZE).fill(null);
+    const keys = Object.fromEntries(
+      Object.entries(p.keys).filter(([target]) => belongsToBank(target)),
+    );
+    const midi = Object.fromEntries(
+      Object.entries(p.midi).filter(([target]) => belongsToBank(target)),
+    );
+    engine().stopPads(ids);
+    setP((old) => ({
+      ...old,
+      banks: old.banks.map((bank, i) => (i === index ? { ...bank, pads: empty } : bank)),
+      keys: Object.fromEntries(
+        Object.entries(old.keys).filter(([target]) => !belongsToBank(target)),
+      ),
+      midi: Object.fromEntries(
+        Object.entries(old.midi).filter(([target]) => !belongsToBank(target)),
+      ),
+    }));
+    setSelected((id) => (id && ids.has(id) ? null : id));
+    setCleared({ bank: index, before, keys, midi });
+    notify(`Банк «${p.banks[index].name}» очищен`);
+  }
+  function undoClear() {
+    if (!cleared || !undoAvailable) return;
+    const { bank, before, keys, midi } = cleared;
+    setP((old) => ({
+      ...old,
+      banks: old.banks.map((b, i) => (i === bank ? { ...b, pads: before } : b)),
+      keys: { ...keys, ...old.keys },
+      midi: { ...midi, ...old.midi },
+    }));
+    setCleared(null);
+    notify(`Банк «${p.banks[bank].name}» восстановлен`);
+  }
   const getSelected = () =>
     current.current.banks.flatMap((b) => b.pads).find((a) => a?.id === selected) ?? null;
   async function refreshDevices() {
@@ -412,20 +471,26 @@ export function App() {
     engineRef.current = a;
     const m = new MidiController();
     midiRef.current = m;
-    a.onChange = () => setTick((n) => n + 1);
+    a.onChange = () => setActivity((n) => n + 1);
     a.onError = fail;
     a.onTrackStart = setSelected;
     a.onAnalysis = (id, data) =>
-      setP((old) => ({
-        ...old,
-        banks: old.banks.map((b) => ({
-          ...b,
-          pads: b.pads.map((p) => (p?.id === id ? { ...p, ...data, bpm: p.bpm ?? data.bpm } : p)),
-        })),
-      }));
+      setP((old) => {
+        const bankIndex = old.banks.findIndex((b) => b.pads.some((pad) => pad?.id === id));
+        if (bankIndex < 0) return old;
+        const banks = [...old.banks];
+        const bank = banks[bankIndex];
+        banks[bankIndex] = {
+          ...bank,
+          pads: bank.pads.map((pad) =>
+            pad?.id === id ? { ...pad, ...data, bpm: pad.bpm ?? data.bpm } : pad,
+          ),
+        };
+        return { ...old, banks };
+      });
     m.onError = fail;
     m.onLog = (line) => setMidiLog((old) => [line, ...old].slice(0, 16));
-    m.onChange = () => setTick((n) => n + 1);
+    m.onChange = () => setActivity((n) => n + 1);
     m.onAction = (target, value) => {
       if (
         (target.startsWith('cell:') && current.current.settings.midiMode !== 'cell') ||
@@ -456,6 +521,8 @@ export function App() {
           const loaded = saved.settings.restore
             ? saved
             : { ...freshProject(), settings: saved.settings, keys: saved.keys, midi: saved.midi };
+          if (!saved.settings.restore)
+            loaded.banks.forEach((b, i) => (b.grid = saved.banks[i].grid));
           const files = await a.register(
             loaded.banks.flatMap((b) => b.pads.filter(Boolean).map((x) => x!.file)),
           );
@@ -481,9 +548,7 @@ export function App() {
       void refreshDevices();
     };
     navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
-    const timer = setInterval(() => setTick((n) => n + 1), 80);
     return () => {
-      clearInterval(timer);
       navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange);
       a.destroy();
       m.resetFeedback();
@@ -497,7 +562,11 @@ export function App() {
     void window.cue.save(p).catch(fail);
     if (!restoreOnce.current) {
       restoreOnce.current = true;
-      void engine().warm(p.banks[p.activeBank].pads.filter((x): x is Pad => !!x && !x.missing));
+      void engine().warm(
+        p.banks[p.activeBank].pads.filter(
+          (x): x is Pad => !!x && !x.missing && (!x.duration || !x.peaks.length),
+        ),
+      );
     }
   }, [p, ready]);
   useEffect(() => {
@@ -652,7 +721,7 @@ export function App() {
       midiRef.current!.feedback(
         new Set([...engine().voices.values()].filter((v) => !v.paused).map((v) => v.pad.id)),
       );
-  }, [tick, ready]);
+  }, [activity, p, ready]);
   async function addFiles(paths?: string[], startIndex?: number) {
     if (busy) return;
     setBusy(true);
@@ -666,7 +735,8 @@ export function App() {
       const bank = current.current.activeBank;
       const pads: Pad[] = [];
       let used = 0;
-      const banks = current.current.banks.map((b) => ({ ...b, pads: [...b.pads] }));
+      const banks = [...current.current.banks];
+      banks[bank] = { ...banks[bank], pads: [...banks[bank].pads] };
       let index = startIndex ?? banks[bank].pads.findIndex((a) => !a);
       for (const file of files) {
         while (
@@ -706,10 +776,13 @@ export function App() {
       const missing = new Set(files.filter((f) => f.missing).map((f) => f.file));
       for (const b of next.banks) for (const a of b.pads) if (a) a.missing = missing.has(a.file);
       setP(next);
+      setCleared(null);
       setSelected(null);
       notify(`Открыт сет «${next.name}»`);
       void engine().warm(
-        next.banks[next.activeBank].pads.filter((x): x is Pad => !!x && !x.missing),
+        next.banks[next.activeBank].pads.filter(
+          (x): x is Pad => !!x && !x.missing && (!x.duration || !x.peaks.length),
+        ),
       );
     } catch (e) {
       fail(e);
@@ -773,7 +846,57 @@ export function App() {
   }
   const sel = p.banks.flatMap((b) => b.pads).find((a) => a?.id === selected) ?? null,
     voice = ready && selected ? engine().voices.get(selected) : null;
-  const position = voice ? engine().position(voice) : (sel?.start ?? 0);
+  useEffect(() => {
+    const root = surface.current;
+    if (!ready || !root) return;
+    const audio = engine();
+    const clock = root.querySelector('.clock')!;
+    const recordTime = root.querySelector('[data-record-time]')!;
+    const drawClock = () => {
+      clock.textContent = new Date().toLocaleTimeString('ru-RU');
+      if (audio.recording) recordTime.textContent = time((Date.now() - audio.recordedAt) / 1000);
+    };
+    drawClock();
+    const timer = setInterval(drawClock, 1000);
+    return () => clearInterval(timer);
+  }, [ready, activity]);
+  useEffect(() => {
+    const root = surface.current;
+    if (!ready || !root) return;
+    const audio = engine();
+    const positionText = root.querySelector('[data-position]')!;
+    const reveal = root.querySelector('[data-wave-reveal]')!;
+    const cursor = root.querySelector('[data-wave-cursor]')!;
+    const mainMeter = root.querySelector<HTMLElement>('[data-meter="main"]')!;
+    const cueMeter = root.querySelector<HTMLElement>('[data-meter="cue"]')!;
+    const pads = [...root.querySelectorAll<HTMLElement>('[data-live-pad]')];
+    const mainActive = [...audio.voices.values()].some((v) => !v.paused);
+    const cueActive = !!audio.cueVoice;
+    const draw = () => {
+      const position = voice ? audio.position(voice) : (sel?.start ?? 0);
+      const label = time(position);
+      if (positionText.textContent !== label) positionText.textContent = label;
+      const x = String(sel?.duration ? clamp(position / sel.duration, 0, 1) * 1000 : 0);
+      reveal.setAttribute('width', x);
+      cursor.setAttribute('x1', x);
+      cursor.setAttribute('x2', x);
+      cursor.setAttribute('visibility', x === '0' ? 'hidden' : 'visible');
+      for (const bar of pads) {
+        const v = audio.voices.get(bar.dataset.livePad!);
+        const ratio =
+          v && Number.isFinite(v.end)
+            ? clamp((audio.position(v) - v.pad.start) / (v.end - v.pad.start), 0, 1)
+            : 0;
+        bar.style.transform = `scaleX(${ratio})`;
+      }
+      mainMeter.style.transform = `scaleX(${mainActive ? Math.min(1, audio.level()) : 0})`;
+      cueMeter.style.transform = `scaleX(${cueActive ? Math.min(1, audio.level(true)) : 0})`;
+    };
+    draw();
+    if (!mainActive && !cueActive) return;
+    const timer = setInterval(draw, 80);
+    return () => clearInterval(timer);
+  }, [ready, activity, p.activeBank, p.banks, sel, voice]);
   const allPads = p.banks
     .flatMap((b, bank) => b.pads.map((pad, index) => ({ pad, bank, index })))
     .filter((x) => x.pad);
@@ -848,7 +971,7 @@ export function App() {
       </div>
     );
   return (
-    <div className={`app ${p.settings.theme}`}>
+    <div ref={surface} className={`app ${p.settings.theme}`}>
       <header className="app-header">
         <div className="brand">
           <div className="brand-icon">
@@ -879,7 +1002,7 @@ export function App() {
             disabled={busy}
           >
             <span className="record-dot" />
-            {engine().recording ? time((Date.now() - engine().recordedAt) / 1000) : 'Запись'}
+            <span data-record-time>{engine().recording ? '0:00' : 'Запись'}</span>
           </button>
           <div className="divider" />
           <IconButton
@@ -957,9 +1080,23 @@ export function App() {
           ))}
         </div>
         <div className="grid-controls">
-          <span>
-            {p.settings.grid[0]} × {p.settings.grid[1]}
-          </span>
+          {undoAvailable && <button onClick={undoClear}>Отменить очистку</button>}
+          <button
+            title="Размер сетки активного банка"
+            onClick={() => {
+              setTab('Интерфейс');
+              setSettings(true);
+            }}
+          >
+            {grid[0]} × {grid[1]}
+          </button>
+          <button
+            className="danger"
+            disabled={busy || !bank.pads.some(Boolean)}
+            onClick={() => clearBank(p.activeBank)}
+          >
+            <Trash2 size={16} /> Очистить банк
+          </button>
           <IconButton
             label="Содержимое и поиск"
             active={contents}
@@ -1021,222 +1158,200 @@ export function App() {
           <div
             className="pad-grid"
             style={{
-              gridTemplateColumns: `repeat(${p.settings.grid[0]}, minmax(95px, 1fr))`,
-              gridTemplateRows: `repeat(${p.settings.grid[1]}, minmax(105px, 1fr))`,
+              gridTemplateColumns: `repeat(${grid[0]}, minmax(95px, 1fr))`,
+              gridTemplateRows: `repeat(${grid[1]}, minmax(105px, 1fr))`,
             }}
           >
-            {p.banks[p.activeBank].pads
-              .slice(0, p.settings.grid[0] * p.settings.grid[1])
-              .map((pad, index) => {
-                const v = pad ? engine().voices.get(pad.id) : null,
-                  playing = !!v && !v.paused && !v.stopping,
-                  cue = pad && engine().cueVoice?.pad.id === pad.id;
-                const target =
-                  p.settings.midiMode === 'cell'
-                    ? `cell:${index}`
-                    : pad
-                      ? `pad:${pad.id}`
-                      : `cell:${index}`;
-                return (
-                  <div
-                    key={index}
-                    role="button"
-                    tabIndex={0}
-                    aria-label={pad ? `Пэд ${index + 1}: ${pad.name}` : `Пустой пэд ${index + 1}`}
-                    draggable={!!pad}
-                    className={`pad ${pad ? 'loaded' : 'empty'} ${playing ? 'playing' : ''} ${selected === pad?.id ? 'focused' : ''} ${midiLearn === target ? 'learning' : ''}`}
-                    style={{ '--pad': pad?.color ?? COLORS[index % 8] } as CSSProperties}
-                    onDragStart={(e) =>
-                      e.dataTransfer.setData(
-                        'application/x-cueforge-pad',
-                        JSON.stringify({ bank: p.activeBank, index }),
-                      )
-                    }
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      e.currentTarget.classList.add('drag-over');
-                    }}
-                    onDragLeave={(e) => e.currentTarget.classList.remove('drag-over')}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      e.currentTarget.classList.remove('drag-over');
-                      const internal = e.dataTransfer.getData('application/x-cueforge-pad');
-                      if (internal) {
-                        try {
-                          const from = JSON.parse(internal);
-                          if (
-                            !Number.isInteger(from.bank) ||
-                            !Number.isInteger(from.index) ||
-                            from.bank < 0 ||
-                            from.bank > 7 ||
-                            from.index < 0 ||
-                            from.index >= BANK_SIZE
-                          )
-                            return;
-                          setP((old) => {
-                            const banks = old.banks.map((b) => ({ ...b, pads: [...b.pads] }));
-                            [banks[from.bank].pads[from.index], banks[old.activeBank].pads[index]] =
-                              [
-                                banks[old.activeBank].pads[index],
-                                banks[from.bank].pads[from.index],
-                              ];
-                            return { ...old, banks };
-                          });
-                        } catch {}
-                      } else {
-                        const files = Array.from(e.dataTransfer.files)
-                          .map((f) => window.cue.filePath(f))
-                          .filter(Boolean);
-                        if (files.length) void addFiles(files, index);
-                        else {
-                          const uri =
-                            e.dataTransfer.getData('text/uri-list') ||
-                            e.dataTransfer.getData('text/plain');
-                          const paths = uri
-                            .split(/[\r\n]+/)
-                            .filter((s) => s.startsWith('file:///'))
-                            .map((s) =>
-                              decodeURIComponent(new URL(s).pathname).replace(
-                                /^\/([A-Za-z]:)/,
-                                '$1',
-                              ),
-                            );
-                          if (paths.length) void addFiles(paths, index);
-                        }
+            {p.banks[p.activeBank].pads.slice(0, grid[0] * grid[1]).map((pad, index) => {
+              const v = pad ? engine().voices.get(pad.id) : null,
+                playing = !!v && !v.paused && !v.stopping,
+                cue = pad && engine().cueVoice?.pad.id === pad.id;
+              const target =
+                p.settings.midiMode === 'cell'
+                  ? `cell:${index}`
+                  : pad
+                    ? `pad:${pad.id}`
+                    : `cell:${index}`;
+              return (
+                <div
+                  key={index}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={pad ? `Пэд ${index + 1}: ${pad.name}` : `Пустой пэд ${index + 1}`}
+                  draggable={!!pad}
+                  className={`pad ${pad ? 'loaded' : 'empty'} ${playing ? 'playing' : ''} ${selected === pad?.id ? 'focused' : ''} ${midiLearn === target ? 'learning' : ''}`}
+                  style={{ '--pad': pad?.color ?? COLORS[index % 8] } as CSSProperties}
+                  onDragStart={(e) =>
+                    e.dataTransfer.setData(
+                      'application/x-cueforge-pad',
+                      JSON.stringify({ bank: p.activeBank, index }),
+                    )
+                  }
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.currentTarget.classList.add('drag-over');
+                  }}
+                  onDragLeave={(e) => e.currentTarget.classList.remove('drag-over')}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.currentTarget.classList.remove('drag-over');
+                    const internal = e.dataTransfer.getData('application/x-cueforge-pad');
+                    if (internal) {
+                      try {
+                        const from = JSON.parse(internal);
+                        if (
+                          !Number.isInteger(from.bank) ||
+                          !Number.isInteger(from.index) ||
+                          from.bank < 0 ||
+                          from.bank > 7 ||
+                          from.index < 0 ||
+                          from.index >= BANK_SIZE
+                        )
+                          return;
+                        setP((old) => {
+                          const banks = old.banks.map((b) => ({ ...b, pads: [...b.pads] }));
+                          [banks[from.bank].pads[from.index], banks[old.activeBank].pads[index]] = [
+                            banks[old.activeBank].pads[index],
+                            banks[from.bank].pads[from.index],
+                          ];
+                          return { ...old, banks };
+                        });
+                      } catch {}
+                    } else {
+                      const files = Array.from(e.dataTransfer.files)
+                        .map((f) => window.cue.filePath(f))
+                        .filter(Boolean);
+                      if (files.length) void addFiles(files, index);
+                      else {
+                        const uri =
+                          e.dataTransfer.getData('text/uri-list') ||
+                          e.dataTransfer.getData('text/plain');
+                        const paths = uri
+                          .split(/[\r\n]+/)
+                          .filter((s) => s.startsWith('file:///'))
+                          .map((s) =>
+                            decodeURIComponent(new URL(s).pathname).replace(/^\/([A-Za-z]:)/, '$1'),
+                          );
+                        if (paths.length) void addFiles(paths, index);
                       }
-                    }}
-                    onClick={(e) => {
-                      if (midiLearn) {
-                        learnMidi(target);
+                    }
+                  }}
+                  onClick={(e) => {
+                    if (midiLearn) {
+                      learnMidi(target);
+                      return;
+                    }
+                    if (pad) {
+                      if (pad.missing) {
+                        setEditor({ bank: p.activeBank, index });
                         return;
                       }
-                      if (pad) {
-                        if (pad.missing) {
-                          setEditor({ bank: p.activeBank, index });
-                          return;
-                        }
-                        void play(pad, e.altKey);
-                      } else void addFiles(undefined, index);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.target !== e.currentTarget) return;
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        pad ? void play(pad, e.altKey) : void addFiles(undefined, index);
-                      }
-                    }}
-                    onContextMenu={(e) => {
+                      void play(pad, e.altKey);
+                    } else void addFiles(undefined, index);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      setEditor({ bank: p.activeBank, index });
-                    }}
-                  >
-                    <div className="pad-top">
-                      <span className="pad-number">{String(index + 1).padStart(2, '0')}</span>
-                      {pad && (
-                        <span className="pad-state">
-                          {pad.missing ? (
-                            <>
-                              <AlertTriangle size={11} />
-                              Нет файла
-                            </>
-                          ) : playing ? (
-                            <>
-                              <AudioLines size={12} />
-                              Играет
-                            </>
-                          ) : v?.paused ? (
-                            'Пауза'
-                          ) : cue ? (
-                            'CUE'
-                          ) : (
-                            time((pad.end ?? pad.duration) - pad.start)
-                          )}
-                        </span>
-                      )}
-                    </div>
-                    {pad ? (
-                      <>
-                        <div className="pad-title">
-                          <h3>{pad.name}</h3>
-                          <span>
-                            {pad.bpm ? `${pad.bpm} BPM` : 'BPM —'}
-                            <i /> {Math.round(pad.volume * 100)}%
-                          </span>
-                        </div>
-                        <div className="pad-bottom">
-                          <span className="keycap">{p.keys[`cell:${index}`]?.key ?? '—'}</span>
-                          <div>
-                            <button
-                              title="Повтор"
-                              className={pad.loop ? 'enabled' : ''}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                changePad(p.activeBank, index, { loop: !pad.loop });
-                              }}
-                            >
-                              <Repeat2 size={13} />
-                            </button>
-                            <button
-                              title="Фейд"
-                              className={pad.fade ? 'enabled' : ''}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                changePad(p.activeBank, index, { fade: !pad.fade });
-                              }}
-                            >
-                              <AudioLines size={13} />
-                            </button>
-                            <button
-                              title="Прослушать в наушниках"
-                              className={cue ? 'enabled' : ''}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void play(pad, true);
-                              }}
-                            >
-                              <Headphones size={13} />
-                            </button>
-                            <button
-                              title="Настроить пэд"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setEditor({ bank: p.activeBank, index });
-                              }}
-                            >
-                              <MoreHorizontal size={15} />
-                            </button>
-                          </div>
-                        </div>
-                        {v && (
-                          <div
-                            className="pad-progress"
-                            style={{
-                              width:
-                                clamp(
-                                  ((engine().position(v) - pad.start) /
-                                    ((pad.end ?? pad.duration) - pad.start)) *
-                                    100,
-                                  0,
-                                  100,
-                                ) + '%',
-                            }}
-                          />
+                      pad ? void play(pad, e.altKey) : void addFiles(undefined, index);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setEditor({ bank: p.activeBank, index });
+                  }}
+                >
+                  <div className="pad-top">
+                    <span className="pad-number">{String(index + 1).padStart(2, '0')}</span>
+                    {pad && (
+                      <span className="pad-state">
+                        {pad.missing ? (
+                          <>
+                            <AlertTriangle size={11} />
+                            Нет файла
+                          </>
+                        ) : playing ? (
+                          <>
+                            <AudioLines size={12} />
+                            Играет
+                          </>
+                        ) : v?.paused ? (
+                          'Пауза'
+                        ) : cue ? (
+                          'CUE'
+                        ) : (
+                          time((pad.end ?? pad.duration) - pad.start)
                         )}
-                      </>
-                    ) : (
-                      <div className="empty-pad">
-                        <Plus size={21} />
-                        <span>Добавить звук</span>
-                        <small>или перетащить файл</small>
-                      </div>
+                      </span>
                     )}
                   </div>
-                );
-              })}
+                  {pad ? (
+                    <>
+                      <div className="pad-title">
+                        <h3>{pad.name}</h3>
+                        <span>
+                          {pad.bpm ? `${pad.bpm} BPM` : 'BPM —'}
+                          <i /> {Math.round(pad.volume * 100)}%
+                        </span>
+                      </div>
+                      <div className="pad-bottom">
+                        <span className="keycap">{p.keys[`cell:${index}`]?.key ?? '—'}</span>
+                        <div>
+                          <button
+                            title="Повтор"
+                            className={pad.loop ? 'enabled' : ''}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              changePad(p.activeBank, index, { loop: !pad.loop });
+                            }}
+                          >
+                            <Repeat2 size={13} />
+                          </button>
+                          <button
+                            title="Фейд"
+                            className={pad.fade ? 'enabled' : ''}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              changePad(p.activeBank, index, { fade: !pad.fade });
+                            }}
+                          >
+                            <AudioLines size={13} />
+                          </button>
+                          <button
+                            title="Прослушать в наушниках"
+                            className={cue ? 'enabled' : ''}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void play(pad, true);
+                            }}
+                          >
+                            <Headphones size={13} />
+                          </button>
+                          <button
+                            title="Настроить пэд"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditor({ bank: p.activeBank, index });
+                            }}
+                          >
+                            <MoreHorizontal size={15} />
+                          </button>
+                        </div>
+                      </div>
+                      {v && <div className="pad-progress" data-live-pad={pad.id} />}
+                    </>
+                  ) : (
+                    <div className="empty-pad">
+                      <Plus size={21} />
+                      <span>Добавить звук</span>
+                      <small>или перетащить файл</small>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
-          {p.banks[p.activeBank].pads
-            .slice(p.settings.grid[0] * p.settings.grid[1])
-            .some(Boolean) && (
+          {p.banks[p.activeBank].pads.slice(grid[0] * grid[1]).some(Boolean) && (
             <div className="hidden-hint">
               В банке есть пэды за пределами сетки. Увеличьте размер сетки в настройках.
             </div>
@@ -1255,7 +1370,7 @@ export function App() {
             <strong>{sel?.name ?? 'Каждый звук — в свой момент'}</strong>
           </div>
           <span className="play-time">
-            {time(position)} <span>/ {time(sel?.end ?? sel?.duration ?? 0)}</span>
+            <b data-position /> <span>/ {time(sel?.end ?? sel?.duration ?? 0)}</span>
           </span>
           {sel && (
             <button
@@ -1301,7 +1416,6 @@ export function App() {
         <Wave
           peaks={sel?.peaks ?? []}
           color={sel?.color}
-          progress={sel?.duration ? position / sel.duration : 0}
           onSeek={(n) => {
             if (sel && voice) void engine().seek(sel.id, n * sel.duration);
           }}
@@ -1374,7 +1488,7 @@ export function App() {
                     })
                   }
                 />
-                <Meter value={engine().level()} />
+                <Meter channel="main" />
               </div>
             </div>
             <div className="output cue">
@@ -1403,7 +1517,7 @@ export function App() {
                     })
                   }
                 />
-                <Meter value={engine().level(true)} />
+                <Meter channel="cue" />
               </div>
             </div>
           </div>
@@ -1444,13 +1558,13 @@ export function App() {
               {tab === 'Интерфейс' && (
                 <>
                   <h3>Рабочая поверхность</h3>
-                  <Field label="Размер сетки">
+                  <Field label={`Сетка банка «${bank.name}»`}>
                     <div className="grid-options">
                       {GRIDS.map((g) => (
                         <button
                           key={g.join('x')}
-                          className={p.settings.grid.join() === g.join() ? 'active' : ''}
-                          onClick={() => changeSettings({ grid: [g[0], g[1]] })}
+                          className={grid.join() === g.join() ? 'active' : ''}
+                          onClick={() => changeGrid(p.activeBank, [g[0], g[1]])}
                         >
                           {g.join(' × ')}
                         </button>
@@ -1458,9 +1572,9 @@ export function App() {
                     </div>
                   </Field>
                   <CustomGrid
-                    key={p.settings.grid.join('x')}
-                    grid={p.settings.grid}
-                    apply={(grid) => changeSettings({ grid })}
+                    key={grid.join('x')}
+                    grid={grid}
+                    apply={(grid) => changeGrid(p.activeBank, grid)}
                   />
                   <Toggle
                     label="Светлая тема"
@@ -1633,29 +1747,27 @@ export function App() {
                   </p>
                   <div
                     className="mapping-grid"
-                    style={{ gridTemplateColumns: `repeat(${p.settings.grid[0]},1fr)` }}
+                    style={{ gridTemplateColumns: `repeat(${grid[0]},1fr)` }}
                   >
-                    {p.banks[p.activeBank].pads
-                      .slice(0, p.settings.grid[0] * p.settings.grid[1])
-                      .map((pad, i) => (
-                        <button
-                          key={i}
-                          className={keyLearn === `cell:${i}` ? 'learning' : ''}
-                          onClick={() => setKeyLearn(`cell:${i}`)}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            learnMidi(
-                              p.settings.midiMode === 'pad' && pad ? `pad:${pad.id}` : `cell:${i}`,
-                            );
-                          }}
-                        >
-                          <small>{String(i + 1).padStart(2, '0')}</small>
-                          <strong>{p.keys[`cell:${i}`]?.key ?? '—'}</strong>
-                          <span>{p.midi[`cell:${i}`] ? 'MIDI' : ' '}</span>
-                        </button>
-                      ))}
+                    {p.banks[p.activeBank].pads.slice(0, grid[0] * grid[1]).map((pad, i) => (
+                      <button
+                        key={i}
+                        className={keyLearn === `cell:${i}` ? 'learning' : ''}
+                        onClick={() => setKeyLearn(`cell:${i}`)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          learnMidi(
+                            p.settings.midiMode === 'pad' && pad ? `pad:${pad.id}` : `cell:${i}`,
+                          );
+                        }}
+                      >
+                        <small>{String(i + 1).padStart(2, '0')}</small>
+                        <strong>{p.keys[`cell:${i}`]?.key ?? '—'}</strong>
+                        <span>{p.midi[`cell:${i}`] ? 'MIDI' : ' '}</span>
+                      </button>
+                    ))}
                   </div>
-                  {Array.from({ length: p.settings.grid[0] * p.settings.grid[1] }, (_, i) =>
+                  {Array.from({ length: grid[0] * grid[1] }, (_, i) =>
                     bindingRow(`cell:${i}`, `Ячейка ${i + 1}`),
                   )}
                   <h3>Банки</h3>
@@ -1929,6 +2041,11 @@ export function App() {
                 }
               />
             </Field>
+            <CustomGrid
+              key={`${bankEdit}:${p.banks[bankEdit].grid.join('x')}`}
+              grid={p.banks[bankEdit].grid}
+              apply={(grid) => changeGrid(bankEdit, grid)}
+            />
             {bindingRow(`bank:${bankEdit}`, 'Переключить банк')}
           </div>
         </Modal>
@@ -1946,7 +2063,10 @@ export function App() {
                 className="danger"
                 onClick={() => {
                   engine().stopAll();
-                  setP({ ...freshProject(), settings: p.settings, keys: p.keys, midi: p.midi });
+                  const fresh = freshProject();
+                  fresh.banks.forEach((b, i) => (b.grid = p.banks[i].grid));
+                  setP({ ...fresh, settings: p.settings, keys: p.keys, midi: p.midi });
+                  setCleared(null);
                   setSelected(null);
                   setConfirmClear(false);
                   setSettings(false);

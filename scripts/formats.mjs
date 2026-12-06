@@ -76,7 +76,7 @@ try {
     await page.waitForTimeout(200);
     assert(
       !(await page.locator('.output .meter span').first().getAttribute('style')).includes(
-        'width: 0%;',
+        'scaleX(0)',
       ),
     );
     results.push('Playback ' + path.extname(files[i]) + (i === 7 ? ' 65 minutes' : ''));

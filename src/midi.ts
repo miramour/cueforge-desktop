@@ -110,6 +110,7 @@ export class MidiController {
     const outputs = [...(this.access?.outputs.values() ?? [])].filter(
       (o) => !this.project.settings.midiOutput || o.id === this.project.settings.midiOutput,
     );
+    if (!outputs.length) return;
     for (const [target, b] of Object.entries(this.project.midi)) {
       if (b.type !== 'note') continue;
       let color = '#ffffff',

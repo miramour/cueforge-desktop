@@ -98,7 +98,7 @@ try {
   await page.getByRole('button', { name: 'Запись', exact: true }).click();
   await page.locator('.pad').first().getByTitle('Прослушать в наушниках', { exact: true }).click();
   await page.waitForFunction(
-    () => document.querySelector('.output.cue .meter span').style.width !== '0%',
+    () => document.querySelector('.output.cue .meter span').style.transform !== 'scaleX(0)',
   );
   await page.waitForTimeout(250);
   await page.getByRole('button', { name: 'Остановить CUE', exact: true }).click();

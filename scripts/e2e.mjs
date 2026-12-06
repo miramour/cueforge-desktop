@@ -44,7 +44,7 @@ try {
   await page.waitForFunction(() => document.querySelectorAll('.pad.playing').length === 1);
   await page.waitForTimeout(350);
   const meter = await page.locator('.output .meter span').first().getAttribute('style');
-  assert(!meter.includes('width: 0%;'));
+  assert(!meter.includes('scaleX(0)'));
   check('Реальное воспроизведение: ненулевой измеренный уровень');
   await page.getByRole('button', { name: 'Начало отсюда' }).click();
   assert.equal(await page.locator('.pad.playing').count(), 1);
@@ -159,7 +159,31 @@ try {
   await page.getByRole('button', { name: '4 × 3', exact: true }).click();
   await page.getByRole('button', { name: 'Готово', exact: true }).click();
   await page.screenshot({ path: path.join(root, 'main.png') });
-  const session = JSON.parse(fs.readFileSync(path.join(profile, 'session.json'), 'utf8'));
+  await page.getByRole('navigation', { name: 'Банки' }).getByRole('button', { name: /^B/ }).click();
+  await page.getByRole('button', { name: '4 × 3', exact: true }).click();
+  await page.getByLabel('Столбцы', { exact: true }).fill('2');
+  await page.getByLabel('Строки', { exact: true }).fill('2');
+  await page.getByRole('button', { name: 'Применить сетку' }).click();
+  await page.getByRole('button', { name: 'Готово', exact: true }).click();
+  assert.equal(await page.locator('.pad').count(), 4);
+  await page.getByRole('navigation', { name: 'Банки' }).getByRole('button', { name: /^A/ }).click();
+  assert.equal(await page.locator('.pad').count(), 12);
+  await page.getByRole('button', { name: 'Пэд 1: Opening trimmed', exact: true }).click();
+  await page.waitForFunction(() => document.querySelectorAll('.pad.playing').length === 1);
+  await page.getByRole('button', { name: 'Очистить банк', exact: true }).click();
+  assert.equal(await page.locator('.pad.loaded').count(), 0);
+  assert.equal(await page.locator('.pad.playing').count(), 0);
+  await page.getByRole('button', { name: 'Отменить очистку', exact: true }).click();
+  assert.equal(await page.locator('.pad.loaded').count(), 2);
+  assert.equal(await page.locator('.pad.playing').count(), 0);
+  check('Сетки банков независимы, очистка останавливает звук и отменяется');
+  const sessionPath = path.join(profile, 'session.json');
+  await page.waitForFunction(
+    async () => (await window.cue.load())?.banks[0]?.pads[0]?.name === 'Opening trimmed',
+  );
+  const session = JSON.parse(fs.readFileSync(sessionPath, 'utf8'));
+  assert.deepEqual(session.banks[0].grid, [4, 3]);
+  assert.deepEqual(session.banks[1].grid, [2, 2]);
   assert.equal(session.banks[0].pads[0].name, 'Opening trimmed');
   assert.equal(session.keys['cell:0'].key, 'Control+F8');
   check('Автосохранение редактирования и клавиш');
