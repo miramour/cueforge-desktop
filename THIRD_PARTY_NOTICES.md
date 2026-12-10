@@ -26,7 +26,3 @@ The dependency lockfile records exact JavaScript versions.
 
 Redistributors must preserve the upstream notices and comply with each component's
 source-distribution obligations. The MIT license does not relicense the FFmpeg binary.
-
-HypeCue is a separate product. Its binaries, source code, branding, screenshots,
-license files and demonstration audio are not distributed in this repository.
-The `.hcpl` adapter implements data-format interoperability only.
